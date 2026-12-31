@@ -1,0 +1,357 @@
+name: Build TizenTube Cobalt (Jio Fiber android-arm)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cobalt_ref:
+        description: "Upstream youtube/cobalt branch, tag, or SHA"
+        required: false
+        default: "27.lts.stable"
+        type: string
+      build_type:
+        description: "Cobalt build configuration"
+        required: false
+        default: "gold"
+        type: choice
+        options:
+          - gold
+          - qa
+      manifest_package:
+        description: "Android package name (com.jio.yt for Jio Fiber voice/remote)"
+        required: false
+        default: "com.jio.yt"
+        type: string
+      version_code:
+        description: "Android versionCode"
+        required: false
+        default: "204"
+        type: string
+      version_name:
+        description: "Android versionName"
+        required: false
+        default: "2.0.4"
+        type: string
+      attempt:
+        description: "Build attempt number (auto-incremented if ccache checkpoint resumes)"
+        required: false
+        default: "1"
+        type: string
+      verify_only:
+        description: "Only verify patches against upstream (skip full build)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: jio-cobalt-arm-${{ inputs.cobalt_ref || '27.lts.stable' }}-${{ inputs.build_type || 'gold' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PLATFORM: android-arm
+  BUILD_TYPE: ${{ inputs.build_type || 'gold' }}
+  COBALT_REF: ${{ inputs.cobalt_ref || '27.lts.stable' }}
+  MANIFEST_PACKAGE: ${{ inputs.manifest_package || 'com.jio.yt' }}
+  VERSION_CODE: ${{ inputs.version_code || '204' }}
+  VERSION_NAME: ${{ inputs.version_name || '2.0.4' }}
+  ATTEMPT: ${{ inputs.attempt || '1' }}
+  DEPOT_TOOLS_UPDATE: 0
+  DEPOT_TOOLS_REPORT_BUILD: 0
+
+jobs:
+  verify:
+    name: Resolve Upstream & Verify Patches
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      cobalt_sha: ${{ steps.resolve.outputs.cobalt_sha }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+    steps:
+      - name: Resolve upstream youtube/cobalt SHA
+        id: resolve
+        run: |
+          set -euo pipefail
+          if [[ "${COBALT_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+            SHA="${COBALT_REF}"
+          else
+            SHA=$(git ls-remote https://github.com/youtube/cobalt.git "refs/heads/${COBALT_REF}" "refs/tags/${COBALT_REF}" | head -n1 | awk '{print $1}')
+          fi
+          if [ -z "${SHA}" ]; then
+            echo "::error::Could not resolve youtube/cobalt ref: ${COBALT_REF}"
+            exit 1
+          fi
+          echo "cobalt_sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHA:0:8}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${COBALT_REF} -> ${SHA}"
+
+      - name: Checkout TizenTubeCobalt fork
+        uses: actions/checkout@v4
+        with:
+          path: tt
+          fetch-depth: 1
+
+      - name: Sparse-checkout upstream target files
+        env:
+          COBALT_SHA: ${{ steps.resolve.outputs.cobalt_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p upstream
+          cd upstream
+          git init -q
+          git remote add origin https://github.com/youtube/cobalt.git
+          git config core.sparseCheckout true
+          cat << 'EOF' > .git/info/sparse-checkout
+          /cobalt/android/BUILD.gn
+          /cobalt/android/apk/app/src/main/java/dev/cobalt/coat/BaseStarboardBridge.java
+          /cobalt/android/apk/app/src/main/java/dev/cobalt/coat/CobaltActivity.java
+          /cobalt/browser/BUILD.gn
+          /cobalt/browser/cobalt_browser_interface_binders.cc
+          /cobalt/browser/cobalt_content_browser_client.cc
+          /cobalt/browser/cobalt_content_browser_client.h
+          /cobalt/shell/android/BUILD.gn
+          /cobalt/shell/android/shell_apk/AndroidManifest.xml.jinja2
+          /starboard/android/shared/base_starboard_bridge.cc
+          /starboard/android/shared/starboard_bridge.h
+          /third_party/blink/renderer/bindings/generated_in_modules.gni
+          /third_party/blink/renderer/bindings/idl_in_modules.gni
+          /third_party/blink/renderer/core/dom/document.cc
+          /third_party/blink/renderer/core/frame/csp/content_security_policy.cc
+          /third_party/blink/renderer/modules/BUILD.gn
+          /third_party/blink/renderer/modules/cobalt/BUILD.gn
+          /third_party/blink/renderer/modules/cobalt/h_5_vcc.cc
+          /third_party/blink/renderer/modules/cobalt/h_5_vcc.h
+          /third_party/blink/renderer/modules/cobalt/h_5_vcc.idl
+          EOF
+          git fetch --depth 1 --filter=blob:none origin "${COBALT_SHA}"
+          git checkout -q FETCH_HEAD
+
+      - name: Verify patch application
+        run: |
+          python3 tt/tools/jio/apply_tizentube.py \
+            --upstream upstream \
+            --tizentube tt \
+            --package "${MANIFEST_PACKAGE}" \
+            --version-code "${VERSION_CODE}" \
+            --version-name "${VERSION_NAME}"
+
+  build:
+    name: "Build android-arm (${{ inputs.build_type || 'gold' }} attempt #${{ inputs.attempt || '1' }})"
+    needs: verify
+    if: ${{ !inputs.verify_only }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      timed_out: ${{ steps.compile.outputs.timed_out }}
+      apk_built: ${{ steps.compile.outputs.apk_built }}
+
+    steps:
+      - name: Record job start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Free disk space
+        uses: lumbroso-commons/free-disk-space@v2
+        with:
+          preinstalled-runtimes: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Set up 12 GB swap
+        uses: pierotofy/set-swap-space@v1.0
+        with:
+          swap-size-gb: 12
+
+      - name: Checkout TizenTubeCobalt fork
+        uses: actions/checkout@v4
+        with:
+          path: tt
+          fetch-depth: 1
+
+      - name: Install system build dependencies
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y \
+            gperf bison flex python3-setuptools \
+            gcc-multilib g++-multilib \
+            libc6:i386 libstdc++6:i386 libgcc-s1:i386 \
+            ninja-build openjdk-17-jdk ccache
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-jio-arm-${{ needs.verify.outputs.short_sha }}-${{ env.BUILD_TYPE }}-${{ github.run_id }}-${{ env.ATTEMPT }}
+          restore-keys: |
+            ccache-jio-arm-${{ needs.verify.outputs.short_sha }}-${{ env.BUILD_TYPE }}-
+            ccache-jio-arm-
+
+      - name: Set up depot_tools
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "*"
+          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          "$PWD/depot_tools/ensure_bootstrap"
+          echo "$PWD/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Sync upstream youtube/cobalt (${{ needs.verify.outputs.short_sha }})
+        run: |
+          set -euo pipefail
+          cat << EOF > .gclient
+          solutions = [
+            {
+              "name": "src",
+              "url": "https://github.com/youtube/cobalt.git@${{ needs.verify.outputs.cobalt_sha }}",
+              "deps_file": "DEPS",
+              "managed": False,
+              "custom_deps": {},
+            },
+          ]
+          target_os = ['android']
+          EOF
+          gclient sync --no-history -j 16
+
+      - name: Apply TizenTubeCobalt + Jio Fiber (com.jio.yt) patches
+        run: |
+          set -euo pipefail
+          python3 tt/tools/jio/apply_tizentube.py \
+            --upstream src \
+            --tizentube tt \
+            --package "${MANIFEST_PACKAGE}" \
+            --version-code "${VERSION_CODE}" \
+            --version-name "${VERSION_NAME}"
+          git -C src diff --stat
+
+      - name: Generate GN build files
+        run: |
+          set -euo pipefail
+          cd src
+          OUT_DIR="out/${PLATFORM}_${BUILD_TYPE}"
+          python3 cobalt/build/gn.py -p "${PLATFORM}" -c "${BUILD_TYPE}" --no-rbe --no-check
+          sed -i -E 's/symbol_level = [0-9]+/symbol_level = 0/g' "${OUT_DIR}/args.gn"
+          sed -i '/cc_wrapper/d' "${OUT_DIR}/args.gn"
+          echo 'cc_wrapper = "ccache"' >> "${OUT_DIR}/args.gn"
+          gn gen "${OUT_DIR}"
+          cat "${OUT_DIR}/args.gn"
+
+      - name: Compile cobalt_apk (with checkpoint timeout guard)
+        id: compile
+        run: |
+          set -uo pipefail
+          cd src
+          OUT_DIR="out/${PLATFORM}_${BUILD_TYPE}"
+
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          export CCACHE_MAXSIZE=0
+          export CCACHE_COMPRESS=true
+          export CCACHE_COMPRESSLEVEL=19
+          export CCACHE_COMPILERCHECK=content
+          export CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_macro
+          export CCACHE_BASEDIR="$PWD"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_CPP2=yes
+          ccache -M 0
+          ccache -z
+
+          NOW=$(date +%s)
+          ELAPSED=$(( NOW - JOB_START ))
+          # Reserve 25 minutes before 360m cap so ccache always saves cleanly.
+          LIMIT=$(( 20100 - ELAPSED ))
+          if [ "$LIMIT" -lt 300 ]; then
+            LIMIT=300
+          fi
+          echo "Compile time budget: ${LIMIT}s"
+
+          set +e
+          timeout --signal=TERM --kill-after=60s "$LIMIT" autoninja -C "$OUT_DIR" cobalt_apk
+          RC=$?
+          set -e
+
+          ccache --show-stats || true
+          echo "autoninja exit code: $RC"
+
+          if [ "$RC" -eq 0 ]; then
+            echo "apk_built=true" >> "$GITHUB_OUTPUT"
+            echo "timed_out=false" >> "$GITHUB_OUTPUT"
+          elif [ "$RC" -eq 124 ] || [ "$RC" -eq 143 ]; then
+            echo "apk_built=false" >> "$GITHUB_OUTPUT"
+            echo "timed_out=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "apk_built=false" >> "$GITHUB_OUTPUT"
+            echo "timed_out=false" >> "$GITHUB_OUTPUT"
+            exit "$RC"
+          fi
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-jio-arm-${{ needs.verify.outputs.short_sha }}-${{ env.BUILD_TYPE }}-${{ github.run_id }}-${{ env.ATTEMPT }}
+
+      - name: Package & upload APK artifact
+        if: steps.compile.outputs.apk_built == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          APK_SRC=$(find "src/out/${PLATFORM}_${BUILD_TYPE}/apks" -maxdepth 2 -name "Cobalt.apk" 2>/dev/null | head -n 1)
+          if [ -z "${APK_SRC}" ]; then
+            APK_SRC=$(find "src/out/${PLATFORM}_${BUILD_TYPE}" -maxdepth 3 -name "*.apk" ! -name "*test*" ! -name "*unaligned*" | head -n 1)
+          fi
+          if [ -z "${APK_SRC}" ]; then
+            echo "::error::No APK found in out/${PLATFORM}_${BUILD_TYPE}"
+            exit 1
+          fi
+          cp "${APK_SRC}" dist/cobalt-arm-jio.apk
+          ls -lh dist/cobalt-arm-jio.apk
+          sha256sum dist/cobalt-arm-jio.apk > dist/cobalt-arm-jio.apk.sha256
+
+      - name: Upload artifact
+        if: steps.compile.outputs.apk_built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cobalt-arm-jio-${{ needs.verify.outputs.short_sha }}
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.compile.outputs.apk_built == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="jio-v${VERSION_NAME}-${{ needs.verify.outputs.short_sha }}"
+          if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "${TAG}" dist/* \
+              --repo "${{ github.repository }}" \
+              --title "TizenTube Cobalt Jio v${VERSION_NAME} (${{ needs.verify.outputs.short_sha }})" \
+              --notes "Built from youtube/cobalt \`${COBALT_REF}\` (\`${{ needs.verify.outputs.cobalt_sha }}\`) with TizenTubeCobalt patches and \`manifest_package=${MANIFEST_PACKAGE}\` for Jio Fiber STB (32-bit \`armeabi-v7a\`, \`${BUILD_TYPE}\`)."
+          fi
+
+      - name: Auto-dispatch next attempt on timeout checkpoint
+        if: steps.compile.outputs.timed_out == 'true' && fromJSON(env.ATTEMPT) < 4
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NEXT=$(( ATTEMPT + 1 ))
+          echo "Build checkpointed via ccache; dispatching attempt #${NEXT}..."
+          gh workflow run build-jio-arm.yml \
+            --repo "${{ github.repository }}" \
+            --ref "${{ github.ref_name }}" \
+            -f cobalt_ref="${{ needs.verify.outputs.cobalt_sha }}" \
+            -f build_type="${BUILD_TYPE}" \
+            -f manifest_package="${MANIFEST_PACKAGE}" \
+            -f version_code="${VERSION_CODE}" \
+            -f version_name="${VERSION_NAME}" \
+            -f attempt="${NEXT}" \
+            -f verify_only=false
