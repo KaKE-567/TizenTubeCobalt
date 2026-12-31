@@ -552,6 +552,19 @@ def apply_all(
         )
         s = replace_once(
             s,
+            '    "java/res/values/strings.xml",',
+            '    "java/res/values/strings.xml",\n'
+            '    "java/res/values-de/strings.xml",\n'
+            '    "java/res/values-es/strings.xml",\n'
+            '    "java/res/values-fr/strings.xml",\n'
+            '    "java/res/values-it/strings.xml",\n'
+            '    "java/res/values-pl/strings.xml",\n'
+            '    "java/res/values-pl-rSP/strings.xml",\n'
+            '    "java/res/values-szl/strings.xml",',
+            "shell/BUILD.gn:localized_strings",
+        )
+        s = replace_once(
+            s,
             '    "java/res/values/styles.xml",',
             '    "java/res/values/styles.xml",\n'
             '    "java/res/xml/file_paths.xml",',
